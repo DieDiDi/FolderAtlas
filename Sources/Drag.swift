@@ -1,10 +1,25 @@
 import AppKit
 
-extension Browser: NSTableViewDataSource, NSTableViewDelegate {
-    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
-    func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
-        guard rows.indices.contains(row) else { return nil }
-        let id = rows[row]
+extension Browser: NSOutlineViewDataSource, NSOutlineViewDelegate {
+    private func listLocation(for item: Any?) -> Location {
+        (item as? UUID).map(Location.folder) ?? location
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        table.children(in: listLocation(for: item)).count
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        table.outlineItem(for: table.children(in: listLocation(for: item))[index])
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        guard table.showsHierarchy, let id = item as? UUID else { return false }
+        return nodes[id] != nil
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
+        guard let id = item as? UUID else { return nil }
         if column?.identifier.rawValue == "name" {
             let key = NSUserInterfaceItemIdentifier("nameCell")
             let cell = table.makeView(withIdentifier:key,owner:nil) as? NameCell ?? NameCell()
@@ -15,7 +30,7 @@ extension Browser: NSTableViewDataSource, NSTableViewDelegate {
             let warning = entries[id] != nil && ![.ready,.checking].contains(availability)
             if warning { cell.field.stringValue += "  ·  " + availability.rawValue }
             if nodes[id] != nil {
-                cell.icon.image = categoryIcon(id, size: 19)
+                cell.icon.image = categoryIcon(id, size: 16)
                 cell.icon.contentTintColor = nil
             } else {
                 cell.icon.image = symbol(warning ? "exclamationmark.triangle" : "folder.badge.gearshape")
@@ -36,19 +51,15 @@ extension Browser: NSTableViewDataSource, NSTableViewDelegate {
         button.setAccessibilityLabel("默认打开应用：" + title); button.toolTip = "更改「" + entry.name + "」的默认打开应用"
         return button
     }
-    func tableViewSelectionDidChange(_ notification: Notification) { if notification.object as? NSTableView === table { updateStatus() } }
-    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        rows.indices.contains(row) ? dragItem(rows[row]) : nil
+    func outlineViewSelectionDidChange(_ notification: Notification) { updateStatus() }
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        table.recordExpansion(notification.userInfo?["NSObject"], expanded: true)
     }
-
-    func stopSpring() { hoverTask?.cancel(); hoverTask = nil; hoverID = nil }
-    private func spring(_ id: UUID?) {
-        if hoverID == id { return }
-        stopSpring()
-        guard let id, id != location.folder else { return }
-        hoverID = id
-        let task = DispatchWorkItem { [weak self] in self?.go(.folder(id)); self?.stopSpring() }
-        hoverTask = task; DispatchQueue.main.asyncAfter(deadline:.now()+1.05,execute:task)
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        table.recordExpansion(notification.userInfo?["NSObject"], expanded: false)
+    }
+    func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
+        (item as? UUID).map(dragItem)
     }
 
     func canDrop(_ board: NSPasteboard, _ loc: Location, before anchor: UUID?) -> NSDragOperation {
@@ -56,42 +67,83 @@ extension Browser: NSTableViewDataSource, NSTableViewDelegate {
         if ids.isEmpty { return board.types?.contains(.fileURL) == true ? .copy : [] }
         return data.canMove(ids,to:loc.folder,before:anchor) ? .move : []
     }
-    func receiveDrop(_ board: NSPasteboard, _ loc: Location, before anchor: UUID?) -> Bool {
-        stopSpring()
+    func receiveDrop(_ board: NSPasteboard, _ loc: Location, before anchor: UUID?, keepingListOpen: Bool = false) -> Bool {
         guard !canDrop(board,loc,before:anchor).isEmpty else { return false }
         let ids = draggedIDs(board)
         if ids.isEmpty {
             let urls = board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
             guard !urls.isEmpty else { return false }
-            add(urls,to:loc)
+            if keepingListOpen {
+                if loc != location, let id = loc.folder, table.row(of: id) != nil { table.expandItem(table.outlineItem(for: id)) }
+                shelf.add(urls, to: loc.folder)
+                rebuild()
+            } else { add(urls,to:loc) }
         } else { shelf.change("移动所选项") { $0.move(ids,to:loc.folder,before:anchor) } }
         return true
     }
-    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
-        let board = info.draggingPasteboard, point = table.convert(info.draggingLocation,from:nil)
-        let at = table.row(at:point)
-        var target = location, anchor: UUID?
-        if rows.indices.contains(at) {
-            let id = rows[at], rect = table.rect(ofRow:at)
-            let fraction = (point.y - rect.minY) / rect.height
-            let external = draggedIDs(board).isEmpty
-            if nodes[id] != nil && (fraction > 0.23 && fraction < 0.77 || sortMode != 0 || external) {
-                table.setDropRow(at,dropOperation:.on); target = .folder(id)
-            } else {
-                if !external && (sortMode != 0 || !search.stringValue.isEmpty) {
-                    stopSpring(); return []
-                }
-                let index = fraction < 0.5 ? at : at+1
-                table.setDropRow(index,dropOperation:.above); anchor = rows.indices.contains(index) ? rows[index] : nil
-            }
-        } else { table.setDropRow(rows.count,dropOperation:.above) }
-        let op = canDrop(board,target,before:anchor)
-        spring(!op.isEmpty && target != location ? target.folder : nil)
-        return op
+    struct ListDropDestination {
+        let location: Location
+        let childIndex: Int
+        let anchor: UUID?
+        let marker: NSRect
+        var isInsertion: Bool { childIndex != NSOutlineViewDropOnItemIndex }
     }
-    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation operation: NSTableView.DropOperation) -> Bool {
-        if operation == .on, rows.indices.contains(row), nodes[rows[row]] != nil { return receiveDrop(info.draggingPasteboard,.folder(rows[row]),before:nil) }
-        return receiveDrop(info.draggingPasteboard,location,before:rows.indices.contains(row) ? rows[row] : nil)
+
+    func listDropTarget(at point: NSPoint, moving ids: Set<UUID>) -> ListDropDestination? {
+        guard table.visibleRect.contains(point) else { return nil }
+        let row = table.row(at: point)
+        let manual = table.showsHierarchy && sortMode == 0 && !ids.isEmpty
+        if let id = table.itemID(at: row) {
+            let frame = table.rect(ofRow: row)
+            let fraction = (point.y - frame.minY) / frame.height
+            if nodes[id] != nil && (!manual || (0.23..<0.77).contains(fraction)) {
+                return ListDropDestination(location: .folder(id), childIndex: NSOutlineViewDropOnItemIndex,
+                                           anchor: nil, marker: frame)
+            }
+            let parent = table.showsHierarchy ? parentLocation(of: id) : location
+            if ids.isEmpty {
+                return ListDropDestination(location: parent, childIndex: NSOutlineViewDropOnItemIndex,
+                                           anchor: nil, marker: frame)
+            }
+            let siblings = table.children(in: parent)
+            guard manual, let sibling = siblings.firstIndex(of: id) else { return nil }
+            let before = fraction < 0.5
+            let index = sibling + (before ? 0 : 1)
+            let anchor = index < siblings.count ? siblings[index] : nil
+            let level = table.level(forRow: row)
+            var lastRow = row
+            if !before {
+                while lastRow + 1 < table.numberOfRows && table.level(forRow: lastRow + 1) > level { lastRow += 1 }
+            }
+            let y = before ? frame.minY : table.rect(ofRow: lastRow).maxY
+            let indent = CGFloat(level) * table.indentationPerLevel
+            let marker = NSRect(x: frame.minX + indent, y: y, width: max(0, frame.width - indent), height: 2)
+            return ListDropDestination(location: parent, childIndex: index, anchor: anchor, marker: marker)
+        }
+        guard ids.isEmpty || (table.showsHierarchy && (manual || ids.contains { parentLocation(of: $0) != location })) else { return nil }
+        let index = manual ? table.children(in: location).count : NSOutlineViewDropOnItemIndex
+        let y = table.numberOfRows == 0 ? table.visibleRect.minY : table.rect(ofRow: table.numberOfRows - 1).maxY
+        return ListDropDestination(location: location, childIndex: index, anchor: nil,
+                                   marker: NSRect(x: 0, y: y, width: table.bounds.width, height: 2))
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
+        let board = info.draggingPasteboard
+        let point = table.convert(info.draggingLocation, from: nil)
+        guard let target = listDropTarget(at: point, moving: draggedIDs(board)) else { return [] }
+        let operation = canDrop(board, target.location, before: target.anchor)
+        if !operation.isEmpty {
+            let parent = target.location == location ? nil : target.location.folder.map(table.outlineItem(for:))
+            outlineView.setDropItem(parent, dropChildIndex: target.childIndex)
+        }
+        return operation
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex: Int) -> Bool {
+        let board = info.draggingPasteboard
+        let point = table.convert(info.draggingLocation, from: nil)
+        guard let target = listDropTarget(at: point, moving: draggedIDs(board)) else { return false }
+        return receiveDrop(board, target.location, before: target.anchor, keepingListOpen: table.showsHierarchy)
     }
 
 }

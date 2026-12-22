@@ -7,9 +7,8 @@ private final class DropGuide: NSView {
 
 extension Browser {
     func trackLocalDrag(_ down: NSEvent, firstDrag: NSEvent, row: Int) -> Bool {
-        guard down.clickCount == 1, rows.indices.contains(row), editingID == nil,
+        guard down.clickCount == 1, let id = table.itemID(at: row), editingID == nil,
               !down.modifierFlags.contains(.control) else { return false }
-        let id = rows[row]
         let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp]
         let ids: Set<UUID> = selection.contains(id) ? selection : [id]
         if !selection.contains(id) { table.selectRowIndexes([row], byExtendingSelection: false) }
@@ -24,37 +23,19 @@ extension Browser {
             let point = table.convert(locationInWindow, from: nil)
             target = nil
             guide.isHidden = true
-            guard table.visibleRect.contains(point) else { hovering = nil; return }
-            let row = table.row(at: point)
-            var loc = self.location, anchor: UUID?, folder: UUID?
-            var mark: NSRect
-            var line = false
-            let direct = search.stringValue.isEmpty
-            if rows.indices.contains(row) {
-                mark = table.rect(ofRow:row)
-                let item = rows[row], fraction = (point.y - mark.minY) / mark.height
-                if nodes[item] != nil && (sortMode != 0 || fraction > 0.23 && fraction < 0.77) {
-                    loc = .folder(item); folder = item
-                } else {
-                    guard direct && sortMode == 0 else { return }
-                    let before = fraction < 0.5
-                    let index = before ? row : row+1
-                    anchor = rows.indices.contains(index) ? rows[index] : nil
-                    mark = NSRect(x:0,y:before ? mark.minY : mark.maxY,width:mark.width,height:2); line = true
-                }
-            } else {
-                guard direct else { return }
-                if sortMode != 0 && ids.allSatisfy({ (entries[$0]?.group ?? nodes[$0]?.parent) == loc.folder }) { return }
-                let y = rows.isEmpty ? table.visibleRect.minY : table.rect(ofRow:rows.count-1).maxY
-                mark = NSRect(x:0,y:y,width:table.bounds.width,height:2); line = true
+            guard let destination = listDropTarget(at: point, moving: ids),
+                  data.canMove(ids, to: destination.location.folder, before: destination.anchor) else {
+                hovering = nil
+                return
             }
-            guard data.canMove(ids, to: loc.folder, before: anchor) else { hovering = nil; return }
-            target = (loc, anchor)
-            drawGuide(mark.intersection(table.visibleRect), in: table, line: line)
+            target = (destination.location, destination.anchor)
+            drawGuide(destination.marker.intersection(table.visibleRect), in: table, line: destination.isInsertion)
+            let folder = destination.isInsertion || destination.location == location ? nil : destination.location.folder
             if hovering != folder { hovering = folder; since = Date() }
             if let folder, Date().timeIntervalSince(since) > 0.9 {
-                go(.folder(folder))
-                hovering = nil
+                if table.showsHierarchy { table.expandItem(table.outlineItem(for: folder)) }
+                else { go(.folder(folder)) }
+                since = Date()
             }
         }
         func drawGuide(_ mark: NSRect, in view: NSView, line: Bool) {

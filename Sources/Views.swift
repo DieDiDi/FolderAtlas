@@ -44,13 +44,15 @@ extension Browser {
         tools.insertArrangedSubview(modePicker, at: tools.arrangedSubviews.count - 2)
         list.hasVerticalScroller = true; list.autohidesScrollers = true
         table.browser = self; table.delegate = self; table.dataSource = self; table.style = .fullWidth
-        table.allowsMultipleSelection = true; table.usesAlternatingRowBackgroundColors = true; table.rowHeight = 35
+        table.allowsMultipleSelection = true; table.usesAlternatingRowBackgroundColors = true; table.rowHeight = 23
+        table.indentationPerLevel = 16; table.autoresizesOutlineColumn = false
         table.allowsColumnReordering = false; table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         for (id,title,width) in [("name","名称",390),("opener","默认打开应用",180)] {
             let col = NSTableColumn(identifier: .init(id)); col.title = title; col.width = CGFloat(width); col.minWidth = 145
             table.addTableColumn(col)
+            if id == "name" { table.outlineTableColumn = col }
         }
-        table.target = self; table.doubleAction = #selector(doubleClick)
+        table.setAccessibilityLabel("列表视图")
         table.registerForDraggedTypes([itemType,.fileURL]); table.setDraggingSourceOperationMask(.move, forLocal: true)
         list.documentView = table
         empty.textColor = .secondaryLabelColor; empty.font = .systemFont(ofSize: 14)
@@ -127,7 +129,8 @@ extension Browser {
     }
     func openSelection() {
         let selected = selection
-        if let id = rows.first(where: selected.contains) ?? data.orderedIDs.first(where: selected.contains) {
+        let firstListItem = viewMode == .list ? table.itemID(at: table.selectedRowIndexes.first ?? -1) : nil
+        if let id = firstListItem ?? rows.first(where: selected.contains) ?? data.orderedIDs.first(where: selected.contains) {
             open(id)
         }
     }
@@ -143,7 +146,10 @@ extension Browser {
         if ids.count == 1, let id = ids.first {
             m.addItem(ActionItem("打开") { self.open(id) })
             m.addItem(ActionItem("重命名…") {
-                if self.viewMode != .columns && !self.rows.contains(id) { self.go(self.nodes[id]?.parent.map(Location.folder) ?? .root) }
+                let visible = self.viewMode == .list ? self.table.row(of: id) != nil : self.rows.contains(id)
+                if self.viewMode != .columns && !visible {
+                    self.go(self.parentLocation(of: id))
+                }
                 self.beginRename(id)
             })
             if let e = entries[id] {

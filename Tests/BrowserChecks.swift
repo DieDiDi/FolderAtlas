@@ -9,7 +9,7 @@ enum BrowserChecks {
         app.setActivationPolicy(.regular)
         DispatchQueue.main.async {
             Task { @MainActor in
-                do { try await run(); print("PASS browser controls, column alignment, drop destination, editing and persistence."); exit(0) }
+                do { try await run(); print("PASS browser controls, list hierarchy, column layout and selection, drop destination, editing and persistence."); exit(0) }
                 catch { print("FAIL: \(error.localizedDescription)"); exit(1) }
             }
         }
@@ -39,6 +39,7 @@ enum BrowserChecks {
         try require(ui.location == .folder(id), "Folder did not open")
         let folders = ["Project1", "X", "Projects_Manage", "Project4", "Project5"].map { dir.appendingPathComponent($0) }
         for folder in folders { try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true) }
+        try FileManager.default.createDirectory(at: folders[0].appendingPathComponent("Unlisted child"), withIntermediateDirectories: false)
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         pasteboard.writeObjects(folders.map { $0 as NSURL })
@@ -48,7 +49,8 @@ enum BrowserChecks {
         ui.up()
         let another = Group(name: "自定义图标", parent: id,
                             appearance: CategoryAppearance(icon: "hammer.fill", color: "teal"))
-        shelf.change("测试分类外观") { $0.groups.append(another) }
+        let nested = Group(name: "子分类", parent: another.id)
+        shelf.change("测试分类外观和层级") { $0.groups.append(contentsOf: [another, nested]) }
         ui.rebuild()
         for mode in BrowserViewMode.allCases {
             ui.setViewMode(mode)
@@ -59,7 +61,10 @@ enum BrowserChecks {
             ui.open(id)
             try require(ui.rows.contains(another.id) && ui.rows.contains(entry.id), "Missing folder or project in " + mode.title)
             try require(ui.categoryIcon(another.id, size: 32).size == NSSize(width: 32, height: 32),"Category icon unavailable")
-            if mode == .columns { try checkColumnAlignment(in: ui, projectNames: ["X", "Projects_Manage"]) }
+            if mode == .columns {
+                try checkColumnAlignment(in: ui, projectNames: ["X", "Projects_Manage"])
+                try checkFolderSelection(in: ui, id: entry.id)
+            }
             ui.up()
             try require(ui.rows.contains(id) && !ui.rows.contains(entry.id),"Children leaked into parent in " + mode.title)
         }
@@ -67,13 +72,90 @@ enum BrowserChecks {
         try require(reloaded.library.groups.first { $0.id == another.id }?.appearance == another.appearance,"Appearance lost after reopen")
         ui.setViewMode(.list)
         try require(ui.rows.contains(id) && !ui.rows.contains(entry.id),"Children leaked into parent")
-        ui.search.stringValue = "Project1"; ui.refreshRows()
-        try require(ui.rows == [entry.id],"Search failed")
+        try checkListTree(in: ui, category: id, childCategory: another.id, grandchild: nested.id, folder: entry.id)
         ui.delete([id]); ui.rebuild()
         try require(shelf.library.entries.isEmpty && shelf.library.groups.isEmpty, "Tree deletion failed")
         shelf.undo(); ui.rebuild()
         try require(Shelf(file:dir.appendingPathComponent("library.json")).library == shelf.library && shelf.library.entries[0].id == entry.id,"Undo/reload failed")
     }
+
+    private static func checkListTree(in ui: Browser, category: UUID, childCategory: UUID, grandchild: UUID, folder: UUID) throws {
+        let outline: NSOutlineView = ui.table
+        let previousSort = ui.sortMode
+        ui.sortMode = 0
+        ui.refreshRows()
+        defer {
+            ui.sortMode = previousSort
+            ui.refreshRows()
+        }
+        func row(of id: UUID) -> Int? {
+            (0..<outline.numberOfRows).first { row in
+                (outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? NameCell)?.itemID == id
+            }
+        }
+
+        try require(outline.numberOfRows == 1 && row(of: category) == 0, "List should start with the category collapsed")
+        let rootItem = try XCTValue(outline.item(atRow: 0))
+        let rootDisclosure = outline.frameOfOutlineCell(atRow: 0)
+        try require(outline.isExpandable(rootItem) && !rootDisclosure.isEmpty, "Category has no disclosure control")
+        outline.selectRowIndexes([0], byExtendingSelection: false)
+        let rightArrow = try XCTValue(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .function,
+                                                      timestamp: 0, windowNumber: ui.window.windowNumber, context: nil,
+                                                      characters: "\u{F703}", charactersIgnoringModifiers: "\u{F703}",
+                                                      isARepeat: false, keyCode: 124))
+        outline.keyDown(with: rightArrow)
+        try require(outline.isItemExpanded(rootItem), "Right arrow did not expand the selected category")
+        try require(ui.location == .root, "Expanding a category changed the browser location")
+
+        let childRow = try XCTValue(row(of: childCategory))
+        let folderRow = try XCTValue(row(of: folder))
+        let childDisclosure = outline.frameOfOutlineCell(atRow: childRow)
+        try require(outline.level(forRow: childRow) == 1 && outline.level(forRow: folderRow) == 1,
+                    "Category children were not indented")
+        try require(!childDisclosure.isEmpty && childDisclosure.minX > rootDisclosure.minX, "Nested disclosure control was not indented")
+        let folderItem = try XCTValue(outline.item(atRow: folderRow))
+        let expandedRowCount = outline.numberOfRows
+        try require(!outline.isExpandable(folderItem) && outline.frameOfOutlineCell(atRow: folderRow).isEmpty,
+                    "A registered folder should be a leaf")
+        outline.expandItem(folderItem)
+        try require(outline.numberOfRows == expandedRowCount, "The contents of a registered folder appeared in the list")
+
+        outline.expandItem(try XCTValue(outline.item(atRow: childRow)))
+        let grandchildRow = try XCTValue(row(of: grandchild))
+        try require(outline.level(forRow: grandchildRow) == 2, "A nested category did not expand in place")
+        let childFrame = outline.rect(ofRow: childRow)
+        let afterChild = NSPoint(x: childFrame.midX, y: childFrame.maxY - 2)
+        let insertion = try XCTValue(ui.listDropTarget(at: afterChild, moving: [grandchild]))
+        try require(insertion.isInsertion && insertion.location == .folder(category) && insertion.anchor == folder,
+                    "Dropping after an expanded category used a child row as the insertion anchor")
+        let intoChild = NSPoint(x: childFrame.midX, y: childFrame.midY)
+        let categoryDrop = try XCTValue(ui.listDropTarget(at: intoChild, moving: [folder]))
+        try require(!categoryDrop.isInsertion && categoryDrop.location == .folder(childCategory),
+                    "Dropping onto a nested category did not target that category")
+        outline.selectRowIndexes([grandchildRow], byExtendingSelection: false)
+        ui.renameSelected()
+        let editor = try XCTValue(ui.window.firstResponder as? NSTextView)
+        editor.insertText("已重命名子分类", replacementRange: editor.selectedRange())
+        editor.insertNewline(nil)
+        try require(ui.name(grandchild) == "已重命名子分类" && row(of: grandchild) != nil, "Renaming a nested row failed")
+
+        outline.selectRowIndexes([try XCTValue(row(of: folder))], byExtendingSelection: false)
+        try require(ui.selection == [folder], "Selecting an indented row selected the wrong item")
+        ui.refreshRows()
+        try require(row(of: grandchild) != nil && ui.selection == [folder], "Refreshing lost expansion or selection")
+
+        ui.search.stringValue = ui.name(folder)
+        ui.refreshRows()
+        try require(outline.numberOfRows == 1 && row(of: folder) == 0 && outline.level(forRow: 0) == 0,
+                    "Search did not present the matching folder at the top level")
+        ui.search.stringValue = ""
+        ui.refreshRows()
+        try require(row(of: grandchild) != nil, "Clearing search did not restore the expanded categories")
+
+        outline.collapseItem(try XCTValue(outline.item(atRow: 0)))
+        try require(outline.numberOfRows == 1 && !ui.selection.contains(folder), "Collapsing a category left a child visible or selected")
+    }
+
     private static func checkColumnAlignment(in ui: Browser, projectNames: [String]) throws {
         func descendants(of view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap(descendants)
@@ -104,6 +186,34 @@ enum BrowserChecks {
             try require(labelFrame.width >= renderedNameWidth && labelFrame.maxX <= openerFrame.minX,
                         "Project name is clipped or overlaps the app chooser")
         }
+    }
+
+    private static func checkFolderSelection(in ui: Browser, id: UUID) throws {
+        let scroll = try XCTValue(ui.columnBrowser.subviews.compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTValue(scroll.documentView)
+        let table = try XCTValue(document.subviews.flatMap(\.subviews).compactMap { ($0 as? NSScrollView)?.documentView as? NSTableView }
+            .first { $0.accessibilityLabel() == ui.label(ui.location) })
+        let row = try XCTValue(ui.rows.firstIndex(of: id))
+        table.scrollRowToVisible(row)
+        let visibleRow = table.rect(ofRow: row).intersection(table.visibleRect)
+        try require(!visibleRow.isEmpty, "Folder row is out of view")
+        let click = table.convert(NSPoint(x: visibleRow.midX, y: visibleRow.midY), to: nil)
+        let visibleViews = document.subviews.filter { !$0.isHidden }
+        let width = document.frame.width
+        let scrollX = scroll.contentView.bounds.minX
+
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTValue(NSEvent.mouseEvent(with: type, location: click, modifierFlags: [],
+                                                       timestamp: 0, windowNumber: ui.window.windowNumber,
+                                                       context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+            if type == .leftMouseDown { table.mouseDown(with: event) }
+            else { table.mouseUp(with: event) }
+        }
+        ui.columnBrowser.layoutSubtreeIfNeeded()
+        try require(ui.selection == [id], "Folder was not selected")
+        try require(document.subviews.filter { !$0.isHidden } == visibleViews, "Selecting a folder revealed another pane")
+        try require(document.frame.width == width && scroll.contentView.bounds.minX == scrollX,
+                    "Selecting a folder changed the horizontal layout")
     }
 
     static func XCTValue<T>(_ value: T?) throws -> T {

@@ -5,11 +5,6 @@ final class ColumnBrowser: NSView {
     private weak var browser: Browser?
     private let scroll = NSScrollView()
     private let document = NSView()
-    private let details = NSStackView()
-    private let previewIcon = NSImageView()
-    private let previewName = NSTextField(labelWithString: "")
-    private let previewPath = NSTextField(wrappingLabelWithString: "")
-    private let previewState = NSTextField(labelWithString: "")
     private var panes: [CategoryColumn] = []
     private var updating = false
     private var autoScrollRight = false
@@ -24,25 +19,6 @@ final class ColumnBrowser: NSView {
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
         scroll.documentView = document
-        details.orientation = .vertical
-        details.alignment = .centerX
-        details.spacing = 9
-        previewIcon.imageScaling = .scaleProportionallyUpOrDown
-        previewIcon.widthAnchor.constraint(equalToConstant: 45).isActive = true
-        previewIcon.heightAnchor.constraint(equalToConstant: 45).isActive = true
-        previewName.font = .systemFont(ofSize: 14, weight: .semibold)
-        previewName.lineBreakMode = .byTruncatingMiddle
-        previewPath.font = .systemFont(ofSize: 11)
-        previewPath.alignment = .center
-        previewPath.textColor = .secondaryLabelColor
-        previewPath.maximumNumberOfLines = 3
-        previewPath.lineBreakMode = .byTruncatingMiddle
-        previewPath.preferredMaxLayoutWidth = 180
-        previewState.font = .systemFont(ofSize: 11)
-        previewState.textColor = .systemOrange
-        [previewIcon, previewName, previewPath, previewState].forEach(details.addArrangedSubview)
-        details.isHidden = true
-        document.addSubview(details)
         scroll.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scroll)
         NSLayoutConstraint.activate([
@@ -61,15 +37,13 @@ final class ColumnBrowser: NSView {
         super.layout()
         let content = scroll.contentSize
         let columnWidth: CGFloat = 296
-        let paneWidth = CGFloat(panes.count) * columnWidth
-        let totalWidth = max(content.width, paneWidth + (details.isHidden ? 0 : 230))
+        let totalWidth = max(content.width, CGFloat(panes.count) * columnWidth)
         document.setFrameSize(NSSize(width: totalWidth, height: content.height))
         var x: CGFloat = 0
         for pane in panes {
             pane.frame = NSRect(x: x, y: 0, width: columnWidth, height: content.height)
             x += columnWidth
         }
-        details.frame = NSRect(x: paneWidth + 22, y: max(0, content.height - 171), width: 185, height: 133)
         if autoScrollRight {
             autoScrollRight = false
             scroll.contentView.scroll(to: NSPoint(x: max(0, totalWidth - content.width), y: 0))
@@ -108,26 +82,8 @@ final class ColumnBrowser: NSView {
                            ids: ids, selection: selected.isEmpty ? Set([next].compactMap { $0 }) : selected,
                            browser: browser, hasQuery: hasQuery)
         }
-        displayPreview(browser.nonListSelection, with: browser)
         needsLayout = true
         layoutSubtreeIfNeeded()
-    }
-
-    private func displayPreview(_ ids: Set<UUID>, with browser: Browser) {
-        guard ids.count == 1, let id = ids.first, let entry = browser.entries[id] else {
-            details.isHidden = true
-            return
-        }
-        let state = browser.shelf.statuses[id] ?? .checking
-        let unavailable = state != .ready && state != .checking
-        previewIcon.image = symbol(unavailable ? "exclamationmark.triangle" : "folder.badge.gearshape")
-        previewIcon.contentTintColor = unavailable ? .systemOrange : .systemBlue
-        previewName.stringValue = entry.name
-        previewPath.stringValue = (entry.path as NSString).abbreviatingWithTildeInPath
-        previewPath.toolTip = entry.path
-        previewState.stringValue = unavailable ? state.rawValue : ""
-        previewState.isHidden = !unavailable
-        details.isHidden = false
     }
 
     func focus() {
@@ -154,9 +110,6 @@ final class ColumnBrowser: NSView {
         updating = true
         pane.table.selectRowIndexes(IndexSet(pane.ids.indices.filter { ids.contains(pane.ids[$0]) }), byExtendingSelection: false)
         updating = false
-        displayPreview(ids, with: browser)
-        autoScrollRight = !details.isHidden
-        needsLayout = true
         browser.updateStatus()
     }
 

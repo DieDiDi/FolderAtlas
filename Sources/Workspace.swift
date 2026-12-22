@@ -58,8 +58,6 @@ final class Browser: NSObject, NSSearchFieldDelegate, NSTextFieldDelegate {
     var sortMode = UserDefaults.standard.integer(forKey: "folderatlas.sort")
     var editingID: UUID?
     private var renameField: NSTextField?
-    var hoverTask: DispatchWorkItem?
-    var hoverID: UUID?
     private var past: [Location] = [], future: [Location] = []
     private var bag = Set<AnyCancellable>()
     private var timer: Timer?
@@ -67,7 +65,7 @@ final class Browser: NSObject, NSSearchFieldDelegate, NSTextFieldDelegate {
     var data: Library { shelf.library }
     var selection: Set<UUID> {
         if viewMode != .list { return nonListSelection }
-        return Set(table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0] : nil })
+        return Set(table.selectedRowIndexes.compactMap(table.itemID(at:)))
     }
 
     init(shelf: Shelf) {
@@ -110,40 +108,45 @@ final class Browser: NSObject, NSSearchFieldDelegate, NSTextFieldDelegate {
         refreshRows()
     }
 
+    func parentLocation(of id: UUID) -> Location {
+        (entries[id]?.group ?? nodes[id]?.parent).map(Location.folder) ?? .root
+    }
+
+    private var browseOrder: [UUID] {
+        if sortMode == 2 { return Array((data.groups.map(\.id) + data.entries.map(\.id)).reversed()) }
+        return data.orderedIDs
+    }
+
+    private func sortByNameIfNeeded(_ ids: [UUID]) -> [UUID] {
+        guard sortMode == 1 else { return ids }
+        return ids.sorted { name($0).localizedStandardCompare(name($1)) == .orderedAscending }
+    }
+
     func browseRows(in location: Location, query rawQuery: String = "") -> [UUID] {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         func matches(_ id: UUID) -> Bool {
+            let parent = parentLocation(of: id)
+            if query.isEmpty { return parent == location }
             let item = entries[id]
             let group = nodes[id]
-            if !query.isEmpty {
-                let fields = [name(id), item?.path ?? "", data.groupName(item?.group ?? group?.id)]
-                guard fields.contains(where: { $0.localizedCaseInsensitiveContains(query) }) else { return false }
-            }
-            switch location {
-            case .root: return query.isEmpty ? (item?.group == nil && group?.parent == nil) : true
-            case .folder(let key):
-                let parent = item?.group ?? group?.parent
-                return query.isEmpty ? parent == key : data.lineage(parent).contains { $0.id == key }
-            }
+            let fields = [name(id), item?.path ?? "", data.groupName(item?.group ?? group?.id)]
+            guard fields.contains(where: { $0.localizedCaseInsensitiveContains(query) }) else { return false }
+            guard let category = location.folder else { return true }
+            return data.lineage(parent.folder).contains { $0.id == category }
         }
-        var result = data.orderedIDs.filter(matches)
-        if sortMode == 1 {
-            result.sort { name($0).localizedStandardCompare(name($1)) == .orderedAscending }
-        } else if sortMode == 2 {
-            result = (data.groups.map(\.id) + data.entries.map(\.id)).reversed().filter(matches)
-        }
-        return result
+        return sortByNameIfNeeded(browseOrder.filter(matches))
     }
 
     func refreshRows(preserving preserved: Set<UUID>? = nil) {
         guard editingID == nil else { return }
         let keep = preserved ?? selection
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        rows = browseRows(in: location, query: query)
+        let listTree = viewMode == .list && query.isEmpty
+        let branches = listTree ? Dictionary(grouping: browseOrder, by: parentLocation(of:)).mapValues(sortByNameIfNeeded) : [:]
+        rows = listTree ? branches[location, default: []] : browseRows(in: location, query: query)
         switch viewMode {
         case .list:
-            table.reloadData()
-            table.selectRowIndexes(IndexSet(rows.indices.filter { keep.contains(rows[$0]) }), byExtendingSelection: false)
+            table.reloadTree(listTree ? branches : [location: rows], searching: !query.isEmpty, keeping: keep)
         case .icons, .gallery:
             nonListSelection = keep.intersection(rows)
             gridGallery.refresh(gallery: viewMode == .gallery)
@@ -161,7 +164,8 @@ final class Browser: NSObject, NSSearchFieldDelegate, NSTextFieldDelegate {
     }
     func updateStatus() {
         let ids = selection
-        status.stringValue = ids.isEmpty ? "\(rows.count) 项" : "已选 \(ids.count) 项，共 \(rows.count) 项"
+        let count = viewMode == .list ? table.numberOfRows : rows.count
+        status.stringValue = ids.isEmpty ? "\(count) 项" : "已选 \(ids.count) 项，共 \(count) 项"
         if ids.count == 1, let id = ids.first, let e = entries[id] { crumb.stringValue = (e.path as NSString).abbreviatingWithTildeInPath }
         else {
             crumb.stringValue = location.folder.map { data.groupName($0).replacingOccurrences(of: " / ", with: "  ›  ") } ?? label(location)
@@ -258,10 +262,6 @@ final class Browser: NSObject, NSSearchFieldDelegate, NSTextFieldDelegate {
         go(loc)
         search.stringValue = ""; rebuild()
     }
-    @objc func doubleClick() {
-        guard rows.indices.contains(table.clickedRow) else { return }
-        open(rows[table.clickedRow])
-    }
     func open(_ id: UUID) {
         if nodes[id] != nil { go(.folder(id)); return }
         guard let e = entries[id] else { return }
@@ -292,11 +292,13 @@ final class Browser: NSObject, NSSearchFieldDelegate, NSTextFieldDelegate {
         let anchor: (NSView, NSRect)?
         switch viewMode {
         case .list:
-            guard let row = rows.firstIndex(of: id) else { return }
+            guard let row = table.row(of: id) else { return }
             table.selectRowIndexes([row], byExtendingSelection: false)
             table.scrollRowToVisible(row)
-            anchor = table.view(atColumn: 0, row: row, makeIfNecessary: true)
-                .map { ($0, $0.bounds.insetBy(dx: 24, dy: 0)) }
+            table.layoutSubtreeIfNeeded()
+            let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NameCell
+            cell?.layoutSubtreeIfNeeded()
+            anchor = cell.map { ($0.field, $0.field.bounds) }
         case .columns:
             nonListSelection = [id]
             columnBrowser.refresh()
